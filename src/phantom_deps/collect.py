@@ -13,6 +13,7 @@ import ast
 import json
 import os
 import re
+import shlex
 import sys
 
 # A few common import-name -> distribution-name mismatches. Best-effort only;
@@ -75,61 +76,128 @@ def _clean_req_name(line: str) -> str | None:
 
 
 def parse_requirements(path: str) -> list[str]:
-    """Parse a requirements.txt-style file, return distribution names."""
+    """Parse requirements and recursively follow local includes."""
     names: list[str] = []
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                name = _clean_req_name(line)
-                if name:
-                    names.append(name)
-    except OSError:
-        pass
+    visited: set[str] = set()
+
+    def visit(filename: str) -> None:
+        key = os.path.realpath(filename)
+        if key in visited:
+            return
+        visited.add(key)
+        try:
+            with open(filename, encoding="utf-8-sig", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            return
+        text = re.sub(r"\\\r?\n", " ", text)
+        for line in text.splitlines():
+            line = line.strip()
+            try:
+                parts = shlex.split(line, comments=True)
+            except ValueError:
+                continue
+            if not parts:
+                continue
+            option = parts[0]
+            include = None
+            if option in ("-r", "--requirement", "-c", "--constraint") and len(parts) > 1:
+                include = parts[1]
+            elif option.startswith(("--requirement=", "--constraint=")):
+                include = option.split("=", 1)[1]
+            elif option.startswith(("-r", "-c")) and len(option) > 2:
+                include = option[2:]
+            if include:
+                visit(os.path.join(os.path.dirname(filename), include))
+                continue
+            egg = re.search(r"[#&]egg=([A-Za-z0-9._-]+)", line)
+            if egg and (line.startswith(("-e ", "--editable ", "git+", "git:", "http://", "https://", "svn+", "hg+", "bzr+"))):
+                names.append(egg.group(1))
+                continue
+            name = _clean_req_name(line)
+            if name:
+                names.append(name)
+    visit(path)
     return names
 
 
 def _parse_pyproject_tomllib(path: str) -> list[str]:
-    import tomllib  # Python 3.11+
+    import tomllib
 
-    names: list[str] = []
     try:
-        with open(path, "rb") as f:
-            data = tomllib.load(f)
-    except (OSError, tomllib.TOMLDecodeError):
-        return names
+        with open(path, encoding="utf-8-sig") as f:
+            data = tomllib.loads(f.read())
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+        return []
+    names: list[str] = []
+    def add(dep):
+        if isinstance(dep, str):
+            name = _clean_req_name(dep)
+            if name:
+                names.append(name)
+
     project = data.get("project", {})
-    deps = list(project.get("dependencies", []) or [])
+    for dep in project.get("dependencies", []) or []:
+        add(dep)
     for group in (project.get("optional-dependencies", {}) or {}).values():
-        deps.extend(group or [])
-    for dep in deps:
-        if not isinstance(dep, str):
+        for dep in group or []:
+            add(dep)
+    for dep in data.get("build-system", {}).get("requires", []) or []:
+        add(dep)
+    groups = data.get("dependency-groups", {}) or {}
+    visited: set[str] = set()
+    def visit_group(group):
+        if group in visited:
+            return
+        visited.add(group)
+        for dep in groups.get(group, []) or []:
+            if isinstance(dep, dict):
+                included = dep.get("include-group")
+                if isinstance(included, str):
+                    visit_group(included)
+            else:
+                add(dep)
+    for group in groups:
+        visit_group(group)
+    poetry = data.get("tool", {}).get("poetry", {})
+    sections = [poetry.get("dependencies", {}), poetry.get("dev-dependencies", {})]
+    sections.extend(g.get("dependencies", {}) for g in poetry.get("group", {}).values() if isinstance(g, dict))
+    for section in sections:
+        if not isinstance(section, dict):
             continue
-        name = _clean_req_name(dep)
-        if name:
+        for name, value in section.items():
+            if name.lower() == "python" or (isinstance(value, dict) and any(k in value for k in ("path", "git", "url"))):
+                continue
             names.append(name)
     return names
 
 
 def _parse_pyproject_regex(path: str) -> list[str]:
-    """Fallback for Python < 3.11: grab the [project] dependencies block."""
-    names: list[str] = []
+    """Best-effort array collection when tomllib is unavailable."""
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8-sig", errors="replace") as f:
             text = f.read()
     except OSError:
-        return names
-    m = re.search(
-        r"^\[project\].*?^dependencies\s*=\s*\[(.*?)\]",
-        text,
-        re.MULTILINE | re.DOTALL,
-    )
-    if not m:
-        return names
-    for quoted in re.findall(r'"([^"]+)"|\'([^\']+)\'', m.group(1)):
-        dep = quoted[0] or quoted[1]
-        name = _clean_req_name(dep)
-        if name:
-            names.append(name)
+        return []
+    names: list[str] = []
+    section = ""
+    # Restrict matching to array assignments in supported sections.
+    headers = list(re.finditer(r"(?m)^\s*\[([^\]\n]+)\]\s*(?:#.*)?$", text))
+    for i, header in enumerate(headers):
+        section = header.group(1).strip()
+        body = text[header.end():headers[i + 1].start() if i + 1 < len(headers) else len(text)]
+        for match in re.finditer(r"(?ms)^\s*([\w.-]+)\s*=\s*\[(.*?)\]", body):
+            key = match.group(1)
+            if not ((section == "project" and key == "dependencies") or
+                    (section == "build-system" and key == "requires") or
+                    section in ("dependency-groups", "project.optional-dependencies")):
+                continue
+            # Ignore inline tables, including include-group references.
+            array = re.sub(r"\{[^}]*\}", "", match.group(2))
+            for quoted in re.findall(r"\"([^\"]+)\"|'([^']+)'", array):
+                name = _clean_req_name(quoted[0] or quoted[1])
+                if name:
+                    names.append(name)
     return names
 
 
@@ -140,18 +208,30 @@ def parse_pyproject(path: str) -> list[str]:
 
 
 def parse_package_json(path: str) -> list[str]:
-    """Return npm dependency names from package.json."""
+    """Return registry dependency names from package.json."""
     names: list[str] = []
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:
             data = json.load(f)
     except (OSError, ValueError):
         return names
-    for section in ("dependencies", "devDependencies", "peerDependencies",
-                    "optionalDependencies"):
+    for section in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
         deps = data.get(section, {})
         if isinstance(deps, dict):
-            names.extend(str(k) for k in deps.keys())
+            for name, value in deps.items():
+                if not isinstance(value, str):
+                    continue
+                if value.startswith("npm:"):
+                    target = value[4:]
+                    name = target.rsplit("@", 1)[0] if "@" in target.lstrip("@") else target
+                    if name:
+                        names.append(name)
+                elif not value.startswith(("file:", "link:", "workspace:", "portal:", "git+", "git:", "github:", "http:", "https:", "./", "../", "/")):
+                    names.append(name)
+    for section in ("bundledDependencies", "bundleDependencies"):
+        deps = data.get(section, [])
+        if isinstance(deps, list):
+            names.extend(name for name in deps if isinstance(name, str))
     return names
 
 
@@ -195,16 +275,24 @@ def scan_imports(root: str) -> list[str]:
     """Walk *.py under root, collect top-level third-party import names."""
     stdlib = _stdlib_names()
     found: set[str] = set()
-    for dirpath, dirnames, filenames in os.walk(root):
+    single = os.path.isfile(root)
+    base = os.path.dirname(os.path.abspath(root)) if single else os.path.abspath(root)
+    local: set[str] = set()
+    for dirpath, dirnames, filenames in os.walk(base):
         dirnames[:] = [d for d in dirnames
                        if d not in ("__pycache__", ".venv", "venv", ".git",
                                     "node_modules", ".tox", "build", "dist")]
+        local.update(os.path.splitext(fn)[0] for fn in filenames if fn.endswith(".py"))
+        if "__init__.py" in filenames:
+            local.add(os.path.basename(dirpath))
+        if any(fn.endswith(".py") for fn in filenames) and os.path.dirname(dirpath) in (base, os.path.join(base, "src")):
+            local.add(os.path.basename(dirpath))
         for fn in filenames:
-            if not fn.endswith(".py"):
+            if not fn.endswith(".py") or (single and os.path.abspath(os.path.join(dirpath, fn)) != os.path.abspath(root)):
                 continue
             path = os.path.join(dirpath, fn)
             try:
-                with open(path, encoding="utf-8", errors="replace") as f:
+                with open(path, encoding="utf-8-sig", errors="replace") as f:
                     tree = ast.parse(f.read(), filename=path)
             except (OSError, SyntaxError, ValueError):
                 continue
@@ -221,7 +309,7 @@ def scan_imports(root: str) -> list[str]:
     third_party = sorted(
         IMPORT_ALIASES.get(name, name)
         for name in found
-        if name and name not in stdlib and not name.startswith("_")
+        if name and name not in stdlib and name not in local and not name.startswith("_")
     )
     # de-duplicate after alias mapping
     seen: set[str] = set()
@@ -251,6 +339,9 @@ def scan_path(target: str) -> ScanResult:
     result = ScanResult()
     if os.path.isfile(target):
         _scan_file(target, result)
+        if target.lower().endswith(".py"):
+            for name in scan_imports(target):
+                result.add_pypi(name, "imports")
         return result
     if os.path.isdir(target):
         for dirpath, dirnames, filenames in os.walk(target):
