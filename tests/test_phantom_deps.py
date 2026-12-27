@@ -166,5 +166,72 @@ class TestEndToEnd(unittest.TestCase):
         self.assertEqual(rc, 1)
 
 
+
+class TestVersion020(unittest.TestCase):
+    def test_requirements_includes_bom_and_continuation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write(tmp, "requirements.txt", "\ufeffrequests==1 \\\n --hash=sha256:abc\n-r child.txt\n--requirement=missing.txt\n-c constraints.txt\n-e .\n-e git+https://example/x#egg=editable-pkg\ngit+https://example/y#egg=vcs-pkg\n")
+            _write(tmp, "child.txt", "--requirement requirements.txt\nnumpy\n")
+            _write(tmp, "constraints.txt", "Django\n")
+            self.assertEqual(collect.parse_requirements(root), ["requests", "numpy", "Django", "editable-pkg", "vcs-pkg"])
+
+    def test_pyproject_sources_and_fallback_bom(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = _write(tmp, "pyproject.toml", "\ufeff[build-system]\nrequires = ['builder']\n[project]\ndependencies = ['requests']\n[dependency-groups]\ndev = ['pytest', {include-group = 'other'}]\nother = ['ruff', {include-group = 'dev'}]\n[tool.poetry.dependencies]\npython = '>=3.9'\nrich = '*'\nlocal = {path = '../x'}\nremote = {git = 'https://x'}\n[tool.poetry.dev-dependencies]\ntox = '*'\n[tool.poetry.group.docs.dependencies]\nsphinx = '*'\n")
+            self.assertEqual(set(collect._parse_pyproject_regex(p)), {"builder", "requests", "pytest", "ruff"})
+            if sys.version_info >= (3, 11):
+                self.assertEqual(set(collect.parse_pyproject(p)), {"builder", "requests", "pytest", "ruff", "rich", "tox", "sphinx"})
+
+    def test_npm_aliases_and_local_values_bom(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = _write(tmp, "package.json", "\ufeff" + json.dumps({"dependencies": {"alias": "npm:real-name@1", "scoped": "npm:@scope/pkg@1", "local": "file:../x", "git": "git+https://x", "web": "https://x", "path": "../x", "normal": "^1"}, "bundleDependencies": ["bundled"]}))
+            self.assertEqual(collect.parse_package_json(p), ["real-name", "@scope/pkg", "normal", "bundled"])
+
+    def test_local_imports_and_single_file_bom(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = _write(tmp, "app.py", "\ufeffimport helper\nimport namespace\nimport pkg\nimport requests\nfrom bs4 import BeautifulSoup\n")
+            _write(tmp, "helper.py", "")
+            os.mkdir(os.path.join(tmp, "namespace"))
+            _write(os.path.join(tmp, "namespace"), "module.py", "")
+            os.mkdir(os.path.join(tmp, "pkg"))
+            _write(os.path.join(tmp, "pkg"), "__init__.py", "")
+            self.assertEqual(set(collect.scan_imports(tmp)), {"requests", "beautifulsoup4"})
+            self.assertEqual({name for name, source in collect.scan_path(p).pypi}, {"requests", "beautifulsoup4"})
+
+    def test_cache_recalculates_and_earliest_file(self):
+        from phantom_deps.registry import _pypi_first_upload
+        payload = {"releases": {"1": [{"upload_time_iso_8601": _iso(2)}, {"upload_time_iso_8601": _iso(100)}]}}
+        self.assertEqual(_pypi_first_upload(payload), datetime.datetime.fromisoformat(_iso(100)))
+        with tempfile.TemporaryDirectory() as tmp, patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            c = RegistryChecker(cache_dir=tmp, new_days=30)
+            self.assertEqual(c.check("brand-new-thing").verdict, Verdict.NEW)
+            c.new_days = 0
+            result = c.check("brand-new-thing")
+            self.assertEqual(result.verdict, Verdict.OK)
+            self.assertGreaterEqual(result.age_days, 5)
+            self.assertEqual(c.lookups, 1)
+            self.assertEqual(c.check("missing").verdict, Verdict.PHANTOM)
+            self.assertEqual(c.check("missing").verdict, Verdict.PHANTOM)
+
+    def test_cli_validation_and_source_attribution(self):
+        from phantom_deps.registry import Check
+        from phantom_deps.report import render_json, render_text
+        for args in (["--new-days", "-1"], ["--timeout", "0"], ["--timeout", "nan"]):
+            with self.subTest(args=args), patch("sys.stderr", new_callable=io.StringIO):
+                with self.assertRaises(SystemExit) as exc:
+                    cli_main(args)
+                self.assertEqual(exc.exception.code, 2)
+        checks = [Check("same", "pypi", Verdict.PHANTOM, None, None), Check("same", "npm", Verdict.PHANTOM, None, None)]
+        sources = {"pypi:same": "requirements.txt", "npm:same": "package.json", "same": "legacy"}
+        self.assertEqual([x["source"] for x in json.loads(render_json(checks, sources))], ["requirements.txt", "package.json"])
+        self.assertIn("npm, from package.json", render_text(checks, sources, color=False))
+        self.assertEqual(json.loads(render_json(checks, {"same": "legacy"}))[0]["source"], "legacy")
+        with tempfile.TemporaryDirectory() as tmp:
+            _write(tmp, "requirements.txt", "same\n")
+            _write(tmp, "package.json", json.dumps({"dependencies": {"same": "1"}}))
+            with patch("urllib.request.urlopen", side_effect=_fake_urlopen), patch("sys.stdout", new_callable=io.StringIO) as out:
+                cli_main([tmp, "--no-cache", "--json"])
+            self.assertEqual([x["source"] for x in json.loads(out.getvalue())], ["requirements.txt", "package.json"])
+
 if __name__ == "__main__":
     unittest.main()
