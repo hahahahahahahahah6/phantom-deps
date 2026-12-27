@@ -39,7 +39,7 @@ def _parse_iso(value: str) -> datetime.datetime | None:
 def _http_json(url: str, timeout: float) -> dict | None:
     """GET url, return parsed JSON, or None on 404. Raises on other errors."""
     req = urllib.request.Request(
-        url, headers={"User-Agent": "phantom-deps/0.1.0", "Accept": "application/json"}
+        url, headers={"User-Agent": "phantom-deps/0.2.0", "Accept": "application/json"}
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -54,12 +54,11 @@ def _pypi_first_upload(payload: dict) -> datetime.datetime | None:
     releases = payload.get("releases") or {}
     earliest: datetime.datetime | None = None
     for files in releases.values():
-        if not files:
-            continue
-        ts = files[0].get("upload_time_iso_8601") or files[0].get("upload_time")
-        dt = _parse_iso(ts) if ts else None
-        if dt and (earliest is None or dt < earliest):
-            earliest = dt
+        for file in files or []:
+            ts = file.get("upload_time_iso_8601") or file.get("upload_time")
+            dt = _parse_iso(ts) if ts else None
+            if dt and (earliest is None or dt < earliest):
+                earliest = dt
     return earliest
 
 
@@ -154,10 +153,13 @@ class RegistryChecker:
             return None
         if (_now_utc() - checked).days > CACHE_TTL_DAYS:
             return None
-        return Check(
-            entry["name"], entry["ecosystem"], entry["verdict"],
-            entry.get("age_days"), entry.get("first_released"),
-        )
+        first_released = entry.get("first_released")
+        first = _parse_iso(first_released) if first_released else None
+        age = (_now_utc() - first).days if first else None
+        verdict = entry["verdict"]
+        if verdict != Verdict.PHANTOM:
+            verdict = Verdict.NEW if age is not None and age < self.new_days else Verdict.OK
+        return Check(entry["name"], entry["ecosystem"], verdict, age, first_released)
 
     def _cache_put(self, key: str, check: Check) -> None:
         self._cache[key] = {
