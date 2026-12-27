@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import math
 import sys
 
 from . import __version__
@@ -46,6 +47,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = ap.parse_args(argv)
 
+    if args.new_days < 0:
+        ap.error("--new-days must be non-negative")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        ap.error("--timeout must be greater than zero")
+
     checker = RegistryChecker(timeout=args.timeout, new_days=args.new_days,
                               use_cache=not args.no_cache)
 
@@ -62,7 +68,7 @@ def main(argv: list[str] | None = None) -> int:
                 if key in seen:
                     continue
                 seen.add(key)
-                sources[name.lower()] = source
+                sources[key] = source
                 checks.append(checker.check(name, ecosystem))
     except FileNotFoundError as exc:
         print(f"phantom-deps: error: {exc}", file=sys.stderr)
