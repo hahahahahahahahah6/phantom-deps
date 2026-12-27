@@ -33,7 +33,7 @@ def render_text(checks: list[Check], sources: dict[str, str],
         lines.append(f"{c['red']}PHANTOM — does not exist on the registry "
                      f"({len(phantoms)}):{c['reset']}")
         for k in phantoms:
-            src = sources.get(k.name.lower(), "?")
+            src = sources.get(f"{k.ecosystem}:{k.name.lower()}", sources.get(k.name.lower(), "?"))
             lines.append(f"  {c['red']}✗{c['reset']} {k.name} "
                          f"{c['dim']}[{k.ecosystem}, from {src}]{c['reset']}")
             if k.error:
@@ -43,7 +43,7 @@ def render_text(checks: list[Check], sources: dict[str, str],
         lines.append(f"{c['yellow']}NEW — published recently, high risk "
                      f"({len(news)}):{c['reset']}")
         for k in news:
-            src = sources.get(k.name.lower(), "?")
+            src = sources.get(f"{k.ecosystem}:{k.name.lower()}", sources.get(k.name.lower(), "?"))
             age = f"{k.age_days}d old" if k.age_days is not None else "age unknown"
             lines.append(f"  {c['yellow']}!{c['reset']} {k.name} ({age}) "
                          f"{c['dim']}[{k.ecosystem}, from {src}]{c['reset']}")
@@ -61,7 +61,7 @@ def render_json(checks: list[Check], sources: dict[str, str]) -> str:
     payload = []
     for k in checks:
         d = k.to_dict()
-        d["source"] = sources.get(k.name.lower())
+        d["source"] = sources.get(f"{k.ecosystem}:{k.name.lower()}", sources.get(k.name.lower()))
         d["registry_url"] = k.registry_url()
         payload.append(d)
     return json.dumps(payload, indent=2)
