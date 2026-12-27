@@ -80,6 +80,13 @@ Typical CI / pre-commit gate:
 phantom-deps . || echo "unverified dependencies — review before installing"
 ```
 
+Collection notes:
+
+- Requirements files follow local `-r`/`--requirement` and `-c`/`--constraint` includes, tolerate missing files and cycles, and handle continuations and VCS egg names.
+- On Python 3.11+, pyproject collection includes project dependencies and optional dependencies, build-system requirements, dependency groups, and registry Poetry dependencies. On Python 3.9–3.10, a best-effort regex fallback collects quoted arrays in project, optional-dependency, build-system and dependency-group sections; it does not parse Poetry tables.
+- npm dependency sections and bundled dependency lists are scanned. npm aliases resolve to their target names; local and URL-based dependencies are skipped.
+- Python imports can be scanned from a directory or a single `.py` file. Local module stems, packages and supported namespace directories are excluded using a best-effort tree scan.
+
 Notes:
 
 - Bare imports are mapped to distribution names on a best-effort basis
